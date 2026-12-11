@@ -1,0 +1,272 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-noshorthands]{babel}
+\usepackage[margin=1.6cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{titlesec}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+\usepackage[hidelinks]{hyperref}
+
+\setlist{nosep, leftmargin=*}
+\captionsetup{font=small, skip=2pt}
+\titleformat*{\section}{\normalsize\bfseries}
+\titlespacing*{\section}{0pt}{5pt}{1pt}
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+\pagestyle{empty}
+
+\begin{document}
+
+\begin{center}
+  {\large\bfseries Detección de violencia en videos de vigilancia: detector espacial YOLO11 y análisis temporal}\\[2pt]
+  {\small Informe Final · MCD8012 Visión Computacional · Prof. Itamar F. Salazar Reque}\\[2pt]
+  {\small \textbf{Integrantes:} Aracely Chavez Ascona, Carlos Felipe Felix Palomino, Hans Arthur Mallma Leon,
+  Jonatan Lavado Azabache, Johan Agustin Barrera Alderete}
+\end{center}
+
+\section*{1. Problema y objetivo}
+Las cámaras de vigilancia generan más video del que un operador puede revisar. Buscamos un sistema que analice un clip
+corto, emita una alerta y además indique \emph{dónde} ocurre la violencia. Una agresión no detectada cuesta más que una
+falsa alarma. Por eso buscamos un \textbf{recall} alto de la clase Violencia sin disparar demasiadas falsas alarmas, y usamos
+el \textbf{F1} de esa clase, que mide ese equilibrio, como métrica principal.
+Combinamos una etapa \textbf{espacial} (detector YOLO11s que localiza la acción) y una etapa \textbf{temporal} (decisión
+a partir de 16 frames), y las comparamos con un baseline de clasificación (AlexNet preentrenada, ver el perfil del proyecto).
+\textbf{A quién afecta.} A los operadores de seguridad, que no pueden revisar todas las cámaras a la vez, y a las personas
+agredidas, que dependen de que alguien lo note a tiempo.
+\textbf{Cambio de alcance respecto del perfil.} El perfil proponía clasificar el video con AlexNet y probar después un LSTM y una
+red 3D. Pasamos a un detector YOLO11s porque entrega la ubicación de la acción, algo que un clasificador no da, y cambiamos
+el protocolo (de 10 frames repartidos en el video a 16 consecutivos) para acercarnos a una alerta en vivo. La red 3D no se probó.
+\textbf{Trabajo previo.} Los métodos clásicos usan descriptores de movimiento con bolsa de palabras (Bermejo et al., 2011; cerca
+de 90\,\% en partidos de hockey) y trabajos recientes usan redes 3D (Haiura e Iftene, 2024; 87.25\,\%), esta última con un detector
+de personas YOLOv8n como filtro previo. Reportan sobre bases distintas a la nuestra, por lo que las cifras no son comparables.
+
+\section*{2. Datos y protocolo}
+Usamos el \emph{Real Life Violence Situations Dataset} (Soliman et al., 2019; 2000 videos). De cada video tomamos un clip de
+\textbf{16 frames consecutivos} (1 de cada 2 frames, $\approx$1 s centrado), a $224\times224$. Elegimos 16 frames porque cubren
+un movimiento completo (un golpe, un empujón) en un tiempo compatible con una alerta en vivo; no probamos 32, y con 8 o 4 frames el resultado es el mismo (Sección 5).
+La partición es por video
+(70/15/15\,\%, semilla fija); tras la limpieza manual quedaron \textbf{643 clips de train, 270 de val y 300 de test}
+(150 violentos y 150 normales).
+
+\textbf{Etiquetado espacial.} Las cajas iniciales vinieron de un YOLO11n preentrenado y se corrigieron a mano a una sola clase
+(\emph{Violencia}). Regla: la caja aparece \textbf{solo desde el contacto} (un puño levantado sin golpear no cuenta) y no se
+marca a los espectadores, para no etiquetar peleas actuadas. El test no tiene cajas: se evalúa \textbf{por video}, con la
+etiqueta del nombre del archivo (\texttt{V\_} / \texttt{NV\_}).
+
+\textbf{Evaluación.} En la comparación final (Tabla 2) las decisiones (umbral de confianza, $k$, umbral del LSTM, parada
+temprana) se toman \textbf{solo en validation}. Las excepciones, que se marcan donde aparecen, son la Tabla 1 y la
+configuración de la demo, elegidas en test. La \textbf{métrica principal} es el F1 de la clase Violencia por video en test: combina el recall con la
+precisión (Sección 1) y es la métrica del perfil. Accuracy, precision y recall la complementan. Los umbrales $c$ y $k$ (y el umbral
+del LSTM y de la fusión) se eligieron maximizando el \textbf{F1 en validation}; elegirlos por accuracy da las mismas cifras en la Tabla 2. Con 300 clips, el
+intervalo de confianza al 95\,\% (bootstrap) es de $\pm$3.5 puntos para una accuracy de 0.89 y de $\pm$4 puntos para un F1 de 0.88, por lo que diferencias menores son ruido.
+
+\section*{3. Arquitectura}
+\begin{figure}[H]
+\centering
+\resizebox{0.80\linewidth}{!}{%
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=2pt, align=center, font=\footnotesize, minimum height=1.5cm, minimum width=3.8cm, text width=3.6cm},
+  base/.style={box, dashed},
+  decbox/.style={box, very thick},
+  arr/.style={->, >=Latex, thick}]
+\node[box] (v) at (0,0) {Clip de video\\(V\_ / NV\_)};
+\node[box] (f) at (4.5,0) {16 frames\\consecutivos\\$224\times224$ ($\approx$1 s)};
+\node[box, very thick] (y) at (9,0) {\textbf{YOLO11s}\\(espacial)\\1 clase: \emph{Violencia}};
+\node[box] (p) at (13.5,0) {Por frame:\\caja + confianza\\(+ vector de 512)};
+\node[box] (t) at (13.5,-2.5) {\textbf{Etapa temporal}\\(a) regla: $\geq k$ de 16\\(b) LSTM bidireccional};
+\node[decbox] (d) at (9,-2.5) {\textbf{Decisión por video:}\\ALERTA / normal};
+\node[base] (a) at (4.5,-2.5) {Baseline: AlexNet\\congelada + lineal\\(promedio de 16)};
+\draw[arr] (v) -- (f);
+\draw[arr] (f) -- (y);
+\draw[arr] (y) -- (p);
+\draw[arr] (p) -- (t);
+\draw[arr] (t) -- (d);
+\draw[arr] (f) -- (a);
+\draw[arr] (a) -- (d);
+\end{tikzpicture}}
+\caption{Arquitectura. Las cajas con línea continua forman el sistema propuesto (etapa espacial YOLO11s + etapa temporal); la
+caja punteada es el baseline de clasificación, evaluado sobre los mismos clips.}
+\end{figure}
+{\small\textbf{Estructura de YOLO11s} (preentrenado en COCO; canales leídos de los pesos entrenados). No la diseñamos: la usamos tal
+cual y solo ajustamos sus pesos.}\par\smallskip
+{\small
+\begin{tabular}{@{}p{1.5cm}p{10.2cm}p{5.4cm}@{}}
+\toprule
+Parte & Bloques & Función\\
+\midrule
+Backbone & 5 convoluciones de paso 2 con 32, 64, 128, 256 y 512 filtros, intercaladas con bloques \texttt{C3k2}; después
+\texttt{SPPF} y \texttt{C2PSA} (atención) & Extrae características, de detalles finos a formas grandes\\
+Neck & 2 \texttt{Upsample} + \texttt{Concat} y 4 bloques \texttt{C3k2} (256, 128, 256 y 512 canales), con 2 convoluciones de paso 2
+& Mezcla las escalas pequeña, media y grande\\
+Cabeza & \texttt{Detect} en 3 escalas, 1 clase (\emph{Violencia}) & Caja y confianza por frame\\
+Total & 181 capas, 9.4\,M de parámetros, 21.7 GFLOPs & Entrada RGB\\
+\bottomrule
+\end{tabular}}
+
+\medskip
+YOLO11s detecta la violencia en cada frame y entrega la caja de mayor confianza. La etapa temporal agrega
+los 16 frames de dos maneras: (a) una \textbf{regla de suavizado} (alerta si al menos $k$ frames superan una confianza $c$) y
+(b) un \textbf{LSTM bidireccional} (entrada: 512 características del backbone, la confianza y la posición de la caja por frame; capa
+de 128, LSTM de 64 por dirección, pooling medio y máximo, dropout 0.3, 5 semillas). El baseline usa AlexNet congelada con una
+capa lineal por frame y el promedio de las 16 probabilidades.
+
+\textbf{Decisión técnica principal: un detector en vez de un clasificador.} Un clasificador solo dice si hay violencia; el detector
+además indica \emph{dónde}, lo que permite al operador mirar el lugar correcto y revisar los errores. Con 643 clips de train,
+partir de un modelo preentrenado en COCO evita entrenar desde cero. El costo es que no mejora la accuracy del baseline
+(Sección 5), y no comparamos otros tamaños de YOLO.
+
+\section*{4. Entrenamiento y mejora de las etiquetas}
+YOLO11s se entrenó en Colab (T4): 45 épocas como máximo, imagen de 640 (los frames de 224 se escalan), batch 32, AdamW
+($lr=10^{-3}$), paciencia 10. La versión
+\textbf{v1} alcanzó en validation (caja) mAP50 0.560 y mAP50-95 0.291 (época 26). Con mAP el modelo parece débil, pero a nivel de
+video rinde mejor, porque la decisión combina varios frames.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\linewidth]{curvas_entrenamiento.png}
+\caption{Entrenamiento de YOLO11s v2. La pérdida de caja de validation se aplana en $\approx$1.0 desde la época 25 mientras la de
+train sigue bajando (sobreajuste leve); la mejor época es la 33 (línea punteada) y el entrenamiento se detuvo en la 43 por
+paciencia. La pérdida de clase de validation es muy ruidosa.}
+\end{figure}
+
+El análisis de etiquetas mostró un problema: \textbf{236 de 383 clips violentos de train tenían frames con caja y frames
+vacíos mezclados} (el 61\,\% de sus frames con caja). Parte de esos vacíos es correcta (antes del primer contacto y después
+del último), pero \textbf{596 frames vacíos estaban en medio de la pelea} (164 clips), entre dos frames con caja. Esto hace que
+frames casi idénticos tengan etiquetas opuestas y provoca parpadeo. En la versión \textbf{v2} rellenamos 578 de esos frames
+copiando la caja del frame con caja más cercano (se omitieron los de 2 o más cajas vecinas) y reentrenamos con los mismos
+hiperparámetros, sin tocar val ni test. En validation (caja) v2 queda en el mismo nivel que v1 (mejor época 33, elegida por el mAP50-95 de validation: mAP50 0.548, mAP50-95 0.298,
+precisión 0.598, recall 0.547), pero a nivel de video mejora:
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{lcccccc}
+\toprule
+Config. (conf, $k$) & 0.2, 3 & 0.2, 4 & 0.3, 3 & 0.4, 2 & 0.5, 4 & mejor\\
+\midrule
+v1 (etiquetas originales) & .855 & .860 & .852 & .840 & .670 & .860\\
+v2 (huecos rellenados)    & \textbf{.887} & .868 & .841 & .848 & .728 & \textbf{.887}\\
+\bottomrule
+\end{tabular}
+\caption{F1 por video en test, mismas configuraciones (en accuracy: v1 .863 y v2 .890 en la columna ``mejor''). v2 $\geq$ v1 en 19 de 24 configuraciones en F1 (20 de 24 en accuracy). La columna ``mejor''
+se eligió en test, por eso es optimista; se muestra solo para comparar las dos versiones.}
+\end{table}
+
+\section*{5. Resultados}
+\begin{table}[H]
+\centering\small
+\begin{tabular}{lcccc}
+\toprule
+Método (300 clips de test; umbrales elegidos en val) & Accuracy & Precision & Recall & F1\\
+\midrule
+AlexNet congelada, por video (baseline)  & .887 & .926 & .840 & .881\\
+AlexNet + LSTM (5 semillas)              & .887 & .946 & .820 & .879\\
+YOLO11s v2 + suavizado (conf 0.10, $k=6$)& .880 & .890 & .867 & .878\\
+YOLO11s v2 + LSTM (5 semillas)           & .890 & .903 & .873 & .888\\
+YOLO11s v2, media de las 3 mayores confianzas & .890 & .859 & \textbf{.933} & \textbf{.895}\\
+Fusión YOLO + AlexNet ($w=0.5$)          & \textbf{.897} & \textbf{.961} & .827 & .889\\
+\bottomrule
+\end{tabular}
+\caption{Resultados por video en test (clase Violencia). Las diferencias entre filas son menores al intervalo de $\pm$3.5 puntos.}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{Todos los métodos quedan entre 0.88 y 0.90 de F1 (y de accuracy).} Las diferencias son de 1 a 3 clips de 300 y no son concluyentes.
+        Pequeños cambios de protocolo (semillas, rejilla de umbrales) movieron una misma cifra hasta 2 puntos.
+  \item \textbf{El LSTM no aporta una mejora medible} ni sobre características de YOLO ni de AlexNet. Con 643 clips de
+        entrenamiento sobreajusta (accuracy de train 0.98 frente a 0.89 en test) y la regla de suavizado ya captura gran parte de
+        la información temporal. Es un resultado negativo que reportamos tal cual.
+  \item \textbf{YOLO iguala al baseline y además localiza.} Si se prioriza el recall (el criterio del problema), la media de las 3
+        mayores confianzas detecta el 93\,\% de las peleas (140 de 150) con F1 0.895 y 23 falsas alarmas; la fusión reduce las falsas alarmas de 23 a 5, pero
+        pierde más peleas (26 frente a 10): es otro punto de operación, no un modelo mejor.
+  \item \textbf{Diferencia con el perfil.} En el perfil, AlexNet obtuvo 0.963 usando 10 frames repartidos en \emph{todo} el video
+        y otra partición (accuracy 0.963, F1 0.964). Con clips de 16 frames consecutivos ($\approx$1 s) la misma receta da accuracy 0.887 y F1 0.881. Una hipótesis (sin probar) es que
+        un segundo de video puede no contener la pelea.
+  \item \textbf{¿Cuántos frames hacen falta?} Con subconjuntos de los mismos 16 frames de YOLO v2 (umbrales elegidos en
+        validation; F1): 16 frames $\to$ 0.878; 8 repartidos en el segundo $\to$ 0.896; los primeros 8 (0.5 s) $\to$ 0.905; 4
+        repartidos $\to$ 0.882. Todo cae dentro del ruido, así que \textbf{no podemos afirmar que 16 sea mejor que 8 o 4}; la
+        ventana de 16 es una decisión de diseño. No probamos 32 frames ni ventanas más largas.
+  \item \textbf{¿Se cumplió el objetivo?} Parcialmente. El sistema emite una alerta y localiza la acción, con un F1 de
+        0.88--0.90 y una accuracy de 0.88--0.90, iguales a los del baseline. Priorizamos el recall: 0.87 con la regla de suavizado (16 falsas alarmas en 150 clips normales) y 0.93 con la media de las 3 mayores
+        confianzas (23 falsas alarmas). La localización no tiene métrica propia en test,
+        porque el test no tiene cajas.
+\end{itemize}
+
+\section*{6. Análisis de errores}
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{ejemplos_acierto_error.png}
+\caption{Un acierto y dos errores en test (el frame con mayor confianza de cada clip). Rojo: caja sobre el umbral 0.2; naranja:
+bajo el umbral. \emph{Izquierda:} pelea detectada en los 16 frames (V\_336). \emph{Centro:} falsa alarma en NV\_687: gente en un pasillo con
+la cámara en movimiento, sin violencia. \emph{Derecha:} pelea en jaula que no se detecta (V\_751): solo hay una caja de 0.14 sobre las piernas.}
+\end{figure}
+En test, YOLO+suavizado falla en 36 clips y AlexNet en 34, pero solo \textbf{17 son comunes} (32\,\% de los 53 clips con algún
+error); en 247 clips (82\,\%) ambos aciertan. Los errores son en su mayoría específicos de cada método, por eso combinarlos
+cambia el punto de operación. De los 12 videos violentos que ambos pierden, en 6 ninguno muestra señal (confianza máxima de YOLO
+$\leq$0.19 y probabilidad de AlexNet $\leq$0.28: V\_582, V\_671, V\_676, V\_690, V\_714, V\_751). Los revisamos a mano y
+hay cuatro causas distintas: (i) \textbf{contacto breve al final de la ventana} (V\_582: 4 frames); (ii) \textbf{violencia leve o
+etiqueta dudosa} (V\_671: empujones; V\_676: un empujón ligero en los 2 últimos frames; V\_714: jugadores amontonados en un partido);
+(iii) \textbf{oclusión} (V\_690: dos personas forcejean de pie detrás de un grupo y parecen estar paradas); y (iv) un
+\textbf{fallo real} (V\_751: pelea en una jaula con 9 frames de contacto que ninguno de los dos modelos detecta). Los casos (i) y (ii)
+apuntan a la ventana fija de 1 s y al ruido de etiquetas; el caso (iv) no tiene explicación en la ventana y queda como limitación. Las falsas alarmas comunes con confianza alta en muchos frames no tienen contacto: NV\_19 son dos corredores con los brazos
+extendidos y muy juntos, y NV\_205 es una jinete a caballo en una toma lejana que salta un obstáculo; NV\_687, la de la figura, es gente en un pasillo con la cámara en movimiento. Una hipótesis (sin probar) es que el modelo
+reacciona a \emph{personas cercanas con poses amplias}, algo común en el deporte, y no solo al contacto.
+
+\section*{7. Demo}
+Implementamos una demo en vivo (OpenCV + el modelo v2) que lee una cámara, un video o el iPhone por cable, mantiene una ventana
+de 16 resultados y muestra la caja y la alerta (al menos $k=3$ frames con caja y confianza $\geq$0.2, configuración elegida en
+test), con deslizadores para $c$ y $k$. Corre a unos 11 cuadros por segundo en un Mac.
+
+\textbf{Problema de mundo abierto.} El modelo solo vio clips con personas. En la demo, con $c=0.2$ marcó como violencia un teclado y
+basura sobre un escritorio (caja de confianza 0.37 en 16 de 16 frames). Añadimos un \textbf{filtro de personas}: una caja cuenta
+solo si se superpone (al menos 30\,\%) con una persona detectada por YOLO11n (COCO). Es un filtro externo y lo declaramos: las
+cifras de las Tablas 1 y 2 son \textbf{sin} filtro. Lo medimos en los 300 clips de test: con la configuración de la demo
+($c=0.2$, $k=3$) el F1 baja de 0.887 a 0.851 (accuracy de 0.890 a 0.863); quita 5 falsas alarmas (13 a 8) pero pierde 13 peleas (FN de 20 a 33). Con la
+configuración elegida en validation el F1 baja de 0.878 a 0.845 (accuracy de 0.880 a 0.850), y probar otras reglas de superposición (5\,\% a 50\,\%) no lo mejora.
+La diferencia está dentro del margen de $\pm$3.5 puntos, pero el filtro \textbf{no ayuda en este dataset}: todos sus clips
+tienen personas, así que no puede mostrar su ventaja (descartar objetos), y el detector de personas a $224\times224$ parece fallar
+en peleas borrosas u ocluidas (hipótesis sin probar). El filtro es una protección para la demo, no una mejora medida.
+
+\section*{8. Conclusiones y limitaciones}
+(1) Un detector espacial YOLO11s con una regla temporal simple clasifica los clips tan bien como un baseline de clasificación
+(0.88--0.90) y además entrega la ubicación de la acción. (2) Arreglar las etiquetas inconsistentes fue la mejora más clara
+(F1 de 0.860 a 0.887 en la configuración óptima, y mejor en 19 de 24 configuraciones). (3) Un LSTM sobre las características no mejoró
+el resultado dentro de nuestro margen de error. (4) Fuera del dataset el detector da falsas alarmas sobre objetos sin personas;
+un filtro de personas lo evita en la demo, pero en el dataset cuesta 13 de 150 peleas. \textbf{Limitación principal:} las falsas alarmas fuera de lo que vio el entrenamiento (objetos de mano, personas juntas con
+poses amplias, escenas sin personas); el filtro de personas no las resuelve. \textbf{Mejora prioritaria:} agregar al entrenamiento clips
+normales difíciles (deporte, personas cercanas, objetos de mano, escenas vacías) y medir las falsas alarmas por hora en video
+continuo de cámaras reales. \textbf{Otras limitaciones:} un solo dataset, un test de 300 clips (margen de
+$\pm$3.5 puntos), la comparación v1/v2 usa configuraciones elegidas en test, no se probaron otros tamaños de YOLO, de ventana
+(32 frames) ni de imagen, y falta medir el desempeño con cámaras propias (cambio de dominio). \textbf{Otras mejoras:} ventanas más largas o varios clips por
+video, seguimiento por persona y una red 3D preentrenada (R(2+1)D).
+
+\section*{9. Aportes y uso de herramientas de IA}
+\begin{center}\small
+\begin{tabular}{@{}p{2.5cm}p{14.5cm}@{}}
+\toprule
+Integrante & Aportes y responsabilidades\\
+\midrule
+Jonatan Lavado & Etiquetado de cajas de train (cerca de 6000 frames), relleno de huecos, entrenamiento, experimentos, código y repositorio.\\
+Hans Mallma & Etiquetado de cajas de validation (cerca de 2400 frames), relleno de huecos y demostración en vivo.\\
+Aracely Chavez & Demostración en vivo, evaluación y línea base, redacción del informe.\\
+Johan Barrera & Video de presentación, planteamiento del problema, arquitectura, limitaciones y filtro de personas.\\
+Carlos Felix & Datos y partición, análisis de errores.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Uso de IA.} Usamos asistentes de IA como apoyo para consultar opciones de arquitectura, revisar y escribir código y experimentos, y redactar el informe. El etiquetado de las cajas y la revisión de los errores se hicieron manualmente.
+
+\medskip
+{\footnotesize \textbf{Código y notebook:} \url{https://github.com/jonatanlavado-utec/violence-detection-yolo} (repositorio público). \textbf{Pesos entrenados (v2):} carpeta \texttt{weights/} del mismo repositorio; el notebook \texttt{02\_reproducir\_resultados} los usa sin reentrenar.
+\textbf{Datos:} Soliman et al., \emph{Violence Recognition from Videos using Deep Learning Techniques}, ICICIS 2019.
+\textbf{Trabajo previo:} Bermejo et al., \emph{Violence Detection in Video Using Computer Vision Techniques}, CAIP 2011;
+Haiura e Iftene, \emph{Detecting Violence in Videos using Convolutional Neural Networks}, Procedia Computer Science 246, 2024.
+\textbf{Modelos:} Ultralytics YOLO11s; torchvision AlexNet (ImageNet).}
+
+\end{document}
