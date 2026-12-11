@@ -10,7 +10,7 @@ Usage (positional arguments are optional, order: source weights conf k):
   demo.py 0 weights/best_v2.pt 0.2 3        # explicit source, weights, conf, k
 Options: --record out.mp4  save the annotated video (backup if something fails live)
          --mirror          flip the camera image like a mirror
-         --sound           play a sound when the alert starts (macOS)
+         --sound           play a sound when the alert starts
          --no-gate         turn OFF the person gate (by default a violence box must overlap a detected person)
          --width N         camera capture width in pixels (default 1280; 0 = driver default)
          --height N        camera capture height in pixels (default 720; 0 = driver default)
@@ -20,7 +20,7 @@ last 16 sampled frames. ALERT when at least k of those 16 are >= conf. Both conf
 sliders. Defaults (conf 0.2, k 3) are the best v2 setting measured on the 300 test clips (acc 0.890).
 Keys: q quit | n next video | space pause
 """
-import argparse, os, sys, time, glob, subprocess
+import argparse, math, os, shutil, sys, time, subprocess
 from pathlib import Path
 from collections import deque
 import cv2
@@ -33,12 +33,15 @@ class ScreenCap:
     """Reads a rectangle of the Mac screen as if it were a camera (used for the iPhone mirrored in QuickTime)."""
 
     def __init__(self, max_width=960, auto=False):
+        if auto and sys.platform != "darwin":
+            sys.exit("'window' mode (QuickTime Player auto-capture) is only supported on macOS. "
+                     "Use 'screen' to drag-select a screen region, or pass a camera index (e.g. 0) or video file.")
         try:
             import mss
         except ImportError:
             sys.exit("Screen mode needs one package. Install it with:\n  pip install mss")
         self.sct, self.max_width = getattr(mss, "MSS", None) and mss.MSS() or mss.mss(), max_width
-        if auto:                                                     # find the QuickTime window by itself
+        if auto:                                                     # find the QuickTime window by itself (macOS only)
             res = subprocess.run(["osascript", "-e", 'tell application "QuickTime Player" to get bounds of front window'],
                                  capture_output=True, text=True)
             try:
@@ -50,7 +53,7 @@ class ScreenCap:
             self.region = {"left": x1, "top": y1 + bar, "width": x2 - x1, "height": y2 - y1 - bar}
             print("Capturing QuickTime window:", self.region)
             return
-        mon = self.sct.monitors[1]                                   # main display
+        mon = self.sct.monitors[1 if len(self.sct.monitors) > 1 else 0]  # main display
         shot = np.ascontiguousarray(np.array(self.sct.grab(mon))[:, :, :3])
         scale = shot.shape[1] / mon["width"]                         # Retina screens: pixels per point (usually 2)
         f = min(1.0, 1400.0 / shot.shape[1])
@@ -94,7 +97,13 @@ ap.add_argument("--width", type=int, default=1280, help="camera capture width (0
 ap.add_argument("--height", type=int, default=720, help="camera capture height (0 = driver default)")
 args = ap.parse_args()
 
+src = os.path.expanduser(args.source)
+if src == "window" and sys.platform != "darwin":
+    sys.exit("'window' mode (QuickTime Player auto-capture) is only supported on macOS. "
+             "Use 'screen' to drag-select a screen region, or pass a camera index (e.g. 0) or video file.")
+
 WINDOW, SAMPLE_FPS, TRAIN_SIZE, WIN = 16, 15, 224, "violence demo"
+VIDEO_EXTS = {".mp4", ".mov", ".avi", ".m4v", ".mkv"}
 device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
 model = YOLO(os.path.expanduser(args.weights))
 # Person gate: a violence box only counts if it overlaps a detected person. Keyboards, desks and other objects have no
@@ -112,13 +121,39 @@ def has_person(box, persons, min_cover=0.3):
     return False
 
 
-src = os.path.expanduser(args.source)
+def safe_fps(cap, default=30.0):
+    raw = cap.get(cv2.CAP_PROP_FPS)
+    return raw if (raw is not None and math.isfinite(raw) and 1.0 <= raw <= 120.0) else default
+
+
+def play_alert_sound():
+    try:
+        if sys.platform == "darwin":
+            if shutil.which("afplay"):
+                subprocess.Popen(["afplay", "/System/Library/Sounds/Basso.aiff"])
+        elif sys.platform == "win32":
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        else:
+            player = shutil.which("paplay") or shutil.which("aplay")
+            sound = "/usr/share/sounds/freedesktop/stereo/bell.oga"
+            if player and os.path.exists(sound):
+                subprocess.Popen([player, sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                print("\a", end="", flush=True)
+    except OSError:
+        pass
+
+
 if src in ("screen", "window"):
     sources, is_camera = [src], True
 elif src.isdigit():
     sources, is_camera = [int(src)], True
 elif os.path.isdir(src):
-    sources = sorted(p for e in ("mp4", "mov", "avi", "m4v", "MP4", "MOV") for p in glob.glob(f"{src}/*.{e}"))
+    sources = sorted(
+        str(p) for p in Path(src).iterdir()
+        if p.is_file() and p.suffix.lower() in VIDEO_EXTS
+    )
     is_camera = False
     if not sources:
         sys.exit(f"No videos found in {src}")
@@ -142,13 +177,14 @@ while not quit_all:
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    fps = safe_fps(cap)
     step = 1 if is_camera else max(1, round(fps / SAMPLE_FPS))
     name = ("iPhone screen (QuickTime)" if s in ("screen", "window") else "camera %s" % s) if is_camera else os.path.basename(str(s))
     hist = deque(maxlen=WINDOW)          # highest box confidence of each sampled frame
     boxes, n, last_sample, t_prev, shown_fps = [], 0, 0.0, time.time(), 0.0
-    frame, window_sized = None, False
+    frame, window_sized, alert_prev = None, False, False
     while True:
+        loop_start = time.perf_counter()
         if not paused:
             ok, frame = cap.read()
             if not ok:
@@ -181,12 +217,21 @@ while not quit_all:
             shown_fps = 0.9 * shown_fps + 0.1 * (1.0 / max(1e-3, now - t_prev)); t_prev = now
         if frame is None:
             break
-        conf = max(0.05, cv2.getTrackbarPos("conf %", WIN) / 100.0)
-        k = max(1, cv2.getTrackbarPos("k de 16", WIN))
+        try:
+            raw_conf = cv2.getTrackbarPos("conf %", WIN)
+            raw_k = cv2.getTrackbarPos("k de 16", WIN)
+        except cv2.error:
+            quit_all = True
+            break
+        if raw_conf < 0 or raw_k < 0:
+            quit_all = True
+            break
+        conf = max(0.05, raw_conf / 100.0)
+        k = max(1, raw_k)
         hits = sum(c >= conf for c in hist)
         alert = hits >= k
         if alert and not alert_prev and args.sound:
-            subprocess.Popen(["afplay", "/System/Library/Sounds/Basso.aiff"])
+            play_alert_sound()
         alert_prev = alert
 
         view = frame.copy()
@@ -212,7 +257,21 @@ while not quit_all:
                 writer = cv2.VideoWriter(os.path.expanduser(args.record), cv2.VideoWriter_fourcc(*"avc1"), 20.0, (w, h))
             writer.write(view)
         cv2.imshow(WIN, view)
-        key = cv2.waitKey(1 if is_camera else max(1, int(1000 / fps) - 20)) & 0xFF
+        if paused:
+            delay = 30
+        elif is_camera:
+            delay = 1
+        else:
+            elapsed_ms = (time.perf_counter() - loop_start) * 1000.0
+            delay = max(1, int(round(1000.0 / fps - elapsed_ms)))
+        key = cv2.waitKey(delay) & 0xFF
+        try:
+            if cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1:
+                quit_all = True
+                break
+        except cv2.error:
+            quit_all = True
+            break
         if key == ord("q"):
             quit_all = True
             break
