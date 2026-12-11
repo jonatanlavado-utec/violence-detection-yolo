@@ -12,6 +12,8 @@ Options: --record out.mp4  save the annotated video (backup if something fails l
          --mirror          flip the camera image like a mirror
          --sound           play a sound when the alert starts (macOS)
          --no-gate         turn OFF the person gate (by default a violence box must overlap a detected person)
+         --width N         camera capture width in pixels (default 1280; 0 = driver default)
+         --height N        camera capture height in pixels (default 720; 0 = driver default)
 
 How it decides: the model looks at about 15 frames per second and keeps the highest box confidence of the
 last 16 sampled frames. ALERT when at least k of those 16 are >= conf. Both conf and k can be changed LIVE with the
@@ -88,10 +90,12 @@ ap.add_argument("--record", default="")
 ap.add_argument("--mirror", action="store_true")
 ap.add_argument("--sound", action="store_true")
 ap.add_argument("--no-gate", action="store_true", help="do not require a person under the violence box")
+ap.add_argument("--width", type=int, default=1280, help="camera capture width (0 = driver default)")
+ap.add_argument("--height", type=int, default=720, help="camera capture height (0 = driver default)")
 args = ap.parse_args()
 
-WINDOW, SAMPLE_FPS, WIN = 16, 15, "violence demo"
-device = "mps" if torch.backends.mps.is_available() else "cpu"
+WINDOW, SAMPLE_FPS, TRAIN_SIZE, WIN = 16, 15, 224, "violence demo"
+device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
 model = YOLO(os.path.expanduser(args.weights))
 # Person gate: a violence box only counts if it overlaps a detected person. Keyboards, desks and other objects have no
 # person under them. Uses the small COCO YOLO11n (downloaded automatically the first time, so run it once with internet).
@@ -121,7 +125,7 @@ elif os.path.isdir(src):
 else:
     sources, is_camera = [src], False
 
-cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
+cv2.namedWindow(WIN, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
 cv2.createTrackbar("conf %", WIN, int(round(args.conf * 100)), 90, lambda v: None)
 cv2.createTrackbar("k de 16", WIN, args.k, 16, lambda v: None)
 
@@ -133,12 +137,17 @@ while not quit_all:
     cap = ScreenCap(auto=(s == "window")) if s in ("screen", "window") else cv2.VideoCapture(s)
     if not cap.isOpened():
         sys.exit(f"Cannot open source: {s}" + ("  (try another camera number, e.g. 0 or 1)" if is_camera else ""))
+    if is_camera and isinstance(s, int) and args.width > 0 and args.height > 0:
+        if sys.platform == "win32":
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     step = 1 if is_camera else max(1, round(fps / SAMPLE_FPS))
     name = ("iPhone screen (QuickTime)" if s in ("screen", "window") else "camera %s" % s) if is_camera else os.path.basename(str(s))
     hist = deque(maxlen=WINDOW)          # highest box confidence of each sampled frame
     boxes, n, last_sample, t_prev, shown_fps = [], 0, 0.0, time.time(), 0.0
-    frame = None
+    frame, window_sized = None, False
     while True:
         if not paused:
             ok, frame = cap.read()
@@ -146,13 +155,24 @@ while not quit_all:
                 break                      # end of video -> next one (playlist loops)
             if args.mirror and is_camera:
                 frame = cv2.flip(frame, 1)
+            if not window_sized:
+                fh0, fw0 = frame.shape[:2]
+                scale = min(1.0, 1280.0 / max(1, fw0))
+                cv2.resizeWindow(WIN, int(fw0 * scale), int(fh0 * scale))
+                print(f"{name}: capture {fw0}x{fh0} | violence infer {TRAIN_SIZE}x{TRAIN_SIZE} | device {device}")
+                window_sized = True
             n += 1
             now = time.time()
             due = (now - last_sample >= 1.0 / SAMPLE_FPS) if is_camera else (n % step == 0)
             if due:
                 last_sample = now
-                r = model.predict(frame, conf=0.05, device=device, verbose=False)[0]
-                boxes = [(tuple(map(int, b)), float(c)) for b, c in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy())]
+                fh, fw = frame.shape[:2]
+                infer_frame = cv2.resize(frame, (TRAIN_SIZE, TRAIN_SIZE))
+                r = model.predict(infer_frame, conf=0.05, device=device, verbose=False)[0]
+                boxes = [
+                    ((int(x1 * fw), int(y1 * fh), int(x2 * fw), int(y2 * fh)), float(c))
+                    for (x1, y1, x2, y2), c in zip(r.boxes.xyxyn.cpu().numpy(), r.boxes.conf.cpu().numpy())
+                ]
                 if person_model is not None and boxes:
                     pr = person_model.predict(frame, conf=0.3, classes=[0], device=device, verbose=False)[0]
                     persons = pr.boxes.xyxy.cpu().numpy()
